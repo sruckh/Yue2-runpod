@@ -99,6 +99,8 @@ class SongParameters:
     #: The caller asked for no vocals. Carried so the response can report it and
     #: so `to_request_json` does not have to infer it from the placeholder.
     instrumental: bool = False
+    #: Cover-only: return transcription and diagnostics without song generation.
+    preflight_only: bool = False
 
     def to_request_json(self) -> dict[str, Any]:
         """The subset we echo back in the response and persist beside the audio."""
@@ -111,6 +113,7 @@ class SongParameters:
             "has_abc": self.abc is not None,
             "lyrics_chars": len(self.lyrics),
             "instrumental": self.instrumental,
+            "preflight_only": self.preflight_only,
         }
 
 
@@ -214,6 +217,11 @@ def validate_job(job: Mapping[str, Any] | None) -> SongParameters:
     # Resolved here so the per-mode lyric rule below has it. The handler calls
     # `validate_mode` as well, but this function must be usable on its own.
     mode = validate_mode(raw)
+    preflight_only = raw.get("preflight_only", False)
+    if not isinstance(preflight_only, bool):
+        raise ValidationError("'preflight_only' must be true or false")
+    if preflight_only and mode != COVER:
+        raise ValidationError("'preflight_only' is supported only for mode='cover'")
 
     style = _require_text(raw.get("style"), "style")
 
@@ -301,6 +309,7 @@ def validate_job(job: Mapping[str, Any] | None) -> SongParameters:
         source_audio=str(source_audio) if source_audio is not None else None,
         lyrics_supplied=lyrics_supplied,
         instrumental=instrumental,
+        preflight_only=preflight_only,
     )
 
 

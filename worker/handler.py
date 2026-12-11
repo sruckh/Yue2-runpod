@@ -478,6 +478,7 @@ def run_create_job(
 
     try:
         _reset_dir(workdir)
+        prepared = modes.ModeResult(mode=mode)
 
         # cover and edit both prepare a score before generation; `create` needs
         # nothing. Doing this here — after the workdir exists but before the
@@ -508,15 +509,36 @@ def run_create_job(
         else:
             mode_stages = {}
 
-        sampler.mark("generate")
-        generation = generate(params, workdir, config)
-        sampler.mark("upload")
-        artifacts = bucket.upload_directory(workdir, job_prefix(job_id, params.id))
-        # Built inside the `try`, and *before* cleanup: assembling the response
-        # can fail, and a local-storage run returns `file://` URLs that would
-        # point at files the `finally` had already deleted.
-        response = build_response(params, artifacts, generation, config)
+        if params.preflight_only:
+            # Deliberately bypass generate() and its required audio artifact.
+            # Startup still boots the resident pipeline; this is not GPU-free.
+            if prepared.score_abc is None or prepared.preflight is None:
+                raise WorkerError("Cover preflight produced no score or compatibility report")
+            sampler.mark("upload")
+            artifacts = bucket.upload_directory(workdir, job_prefix(job_id, params.id))
+            score = artifacts.get("cover_score.abc")
+            if score is None:
+                raise WorkerError("Cover preflight produced no score artifact to return")
+            response = {
+                "status": "preflight_complete",
+                "audio_url": None,
+                "score_abc_url": score.url,
+                "seed": params.seed,
+                "cot": params.cot,
+                "artifact_urls": {name: art.url for name, art in sorted(artifacts.items())},
+                "request": params.to_request_json(),
+            }
+        else:
+            sampler.mark("generate")
+            generation = generate(params, workdir, config)
+            sampler.mark("upload")
+            artifacts = bucket.upload_directory(workdir, job_prefix(job_id, params.id))
+            # Assemble before cleanup; local file:// artifacts must still exist.
+            response = build_response(params, artifacts, generation, config)
+        if mode == COVER and prepared.preflight is not None:
+            response["cover_preflight"] = prepared.preflight
         response["mode"] = mode
+        response["preflight_only"] = params.preflight_only
         if mode_stages:
             response["stages"] = mode_stages
         vram = sampler.stop()
@@ -540,7 +562,7 @@ def run_create_job(
         # worth keeping, and it accumulates one recording per cover job.
         _cleanup_job_downloads(job_id)
 
-    log.info("job %s complete: %s", job_id, response["audio_url"])
+    log.info("job %s complete: %s", job_id, response["audio_url"] or "cover preflight (no audio)")
     return response
 
 

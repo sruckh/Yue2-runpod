@@ -38,6 +38,7 @@ All three are **verified end to end on hardware** — see [Current scope](#curre
 // response
 {
   "mode":          "create",
+  "preflight_only": false,                  // true only for a cover preflight result
   "audio_url":     "https://…/audio.flac",  // presigned, 7-day expiry
   "score_abc_url": "https://…/score.abc",   // the plan the model wrote first
   "duration":      214.85,                  // seconds of audio
@@ -61,7 +62,7 @@ generating:
 ```jsonc
 // cover
 "stages": {
-  "sheetsage": { "ok": true, "seconds": 22.4, "environment": { … } },
+  "sheetsage": { "ok": true, "seconds": 22.4, "warnings": [], "environment": { … } },
   "asr":       { "ok": true, "seconds": 78.4, "used": true,
                  "reason": "transcribed",
                  "language": "English",          // detected in the recording
@@ -121,6 +122,7 @@ for a cover, because it is *detected* from the recording rather than chosen.
 | `abc` | no | An external ABC score. **Requires `cot="full"` or `cot="melody"`** — a score needs a plan to hang off, and `cot="off"` has none. |
 | `instrumental` | no | Boolean. Requests no vocals — see below. |
 | `source_audio` | `cover` only | **Yes for `cover`.** An `https://` URL or a base64 `data:` payload. |
+| `preflight_only` | no | Strict boolean, default `false`. `true` is cover-only: transcribe and return diagnostics/score without generating audio. Still requires `style`, source audio, storage, and a booted GPU worker. |
 | `id` | no | Artifact path component. Defaults to `"song"`. |
 
 Anything unrecognised is ignored; anything malformed returns `{"error": …}`.
@@ -181,6 +183,107 @@ chords itself. An edit keeps the supplied harmony — that is what `cot="full"`
 means there. **Editing re-renders the whole song**; the waveform outside the
 edited region is not preserved.
 
+### Cover lyric compatibility and preflight-only requests
+
+A cover preserves a transcribed melody; it does **not** automatically fit arbitrary
+replacement words to that melody. Phrase lengths, syllables, stresses and section
+order should be reviewed before rendering. Stronger `cfg_scale` is not a dedicated
+lyric-accuracy control and can worsen intelligibility. This change does not alter
+its default or silently rewrite lyrics or vocal rhythm.
+
+Every cover now runs a lightweight advisory structure check **after transcription
+and before song generation**. Normal covers continue rendering even when it finds
+warnings. The response adds:
+
+```jsonc
+"cover_preflight": {
+  "version": 1,
+  "status": "needs_review",                 // never a pronunciation or alignment pass
+  "scope": "section_structure_only",
+  "section_comparison": "match",            // match | mismatch | unknown
+  "lyrics_source": "supplied",              // supplied | transcribed
+  "lyrics_chars": 42,
+  "seed": 831001,
+  "cfg_scale": null,                        // null = omitted, use pipeline default
+  "cfg_scale_source": "pipeline_default",   // pipeline_default | request
+  "cot": "melody",
+  "lyric_sections": [{ "label": "Verse", "section": "verse", "lines": 1, "words": 3 }],
+  "score_sections": [{ "label": "verse", "section": "verse", "has_vocal_notes": true }],
+  "lyric_vocal_order": ["verse"],
+  "score_vocal_order": ["verse"],
+  "unrecognized_score_comments": [],
+  "transcription_warnings": [],             // also in stages.sheetsage.warnings
+  "warnings": [],                          // objects: { "code": "…", "message": "…" }
+  "word_alignment": "not_checked",
+  "pronunciation": "not_checked",
+  "limitations": ["…"]
+}
+```
+
+Only standalone lyric tags and native score comments such as `[Verse 1]` and
+`% verse` are recognized. Numbered sections retain their order and multiplicity.
+Recognized names are intro, verse, pre-chorus, chorus, bridge, interlude,
+instrumental, solo and outro. Empty lyric blocks and score sections without vocal
+notes are excluded from the sung-section comparison. Unknown lyric tags,
+unrecognized body comments, unsectioned vocal notes or missing section information
+make comparison `unknown`, not an error or an inferred match. Line/word counts are
+text counts, **not syllable or phrase-fit measurements**. A `match` still requires
+human musical review and does not guarantee that YuE2 will sing every word.
+
+Warning codes are `missing_lyric_sections`, `unknown_lyric_sections`,
+`ambiguous_score_structure`, `section_order_mismatch`, and
+`transcription_warnings`. None automatically blocks generation.
+
+To review before rendering, submit through the same RunPod route and poll normally:
+
+```json
+{
+  "input": {
+    "mode": "cover",
+    "preflight_only": true,
+    "source_audio": "https://example.invalid/reference.mp3",
+    "style": "English, warm pop vocal, clear diction",
+    "lyrics": "[Verse]\nKeep these exact words",
+    "cfg_scale": 1.2,
+    "seed": 831001
+  }
+}
+```
+
+A successful preflight-only **output** has this distinct shape:
+
+```jsonc
+{
+  "status": "preflight_complete",            // worker output, not RunPod's outer job status
+  "mode": "cover",
+  "preflight_only": true,
+  "audio_url": null,
+  "score_abc_url": "https://…/cover_score.abc",
+  "seed": 831001,
+  "cot": "melody",
+  "cover_preflight": { "…": "same report as above" },
+  "stages": { "…": "same transcription stage metadata" },
+  "artifact_urls": {
+    "cover_score.abc": "https://…/cover_score.abc",
+    "cover_lyrics.txt": "https://…/cover_lyrics.txt",
+    "cover_preflight.json": "https://…/cover_preflight.json"
+    // plus raw transcription artifacts
+  },
+  "request": { "…": "request summary", "preflight_only": true },
+  "vram": { "…": "normal sampling metadata" }
+}
+```
+
+No audio, generated duration, decoder, or generation truncation is reported for
+this branch. Frontends must check `preflight_only` before treating completion as a
+playable song. Preflight still incurs normal endpoint boot and transcription GPU
+time. It is not cached generation or a resume token: another normal cover request
+transcribes again. For a reviewed/edited score, download `cover_score.abc` and
+`cover_lyrics.txt` and supply their text through the existing `edit` mode, which
+uses `cot="full"`; review that score-conditioned workflow separately rather than
+assuming it is bit-identical to a melody-mode cover. Sending `abc` to `cover` does
+not bypass its source transcription.
+
 ### Artifacts
 
 Every job uploads its working directory. `create` produces ~11 files; `cover` and
@@ -190,6 +293,7 @@ Every job uploads its working directory. `create` produces ~11 files; `cover` an
 audio.flac  score.abc  plan.json  latent.npy  semantic.npy  abc_tokens.npy
 prefix.npy  config.json  request.json  result.json  plan_manifest.json
 sheetsage/…   asr/…        ← cover only: the raw transcription and its metadata
+cover_preflight.json  cover_score.abc  cover_lyrics.txt   ← every cover, before rendering
 ```
 
 `artifact_urls` is keyed by relative path, so `sheetsage/score.abc` (raw
@@ -278,6 +382,7 @@ worker/
 ├── config.py              environment-driven settings
 ├── modes.py               create | cover | edit dispatch
 ├── abc_score.py           ABC validation and chord stripping
+├── cover_preflight.py     advisory cover section compatibility (no automatic fitting)
 ├── subprocess_runner.py   runs one model family as its own subprocess
 ├── vram.py                device-wide memory sampling, per job
 ├── check_env.py           asserts each environment matches its pins

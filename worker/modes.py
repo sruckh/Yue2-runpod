@@ -40,12 +40,14 @@ re-renders the whole song — the waveform outside the edit is **not** preserved
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import abc_score
+import cover_preflight
 from subprocess_runner import (
     MAIN_INTERPRETER,
     run_stage,
@@ -122,6 +124,8 @@ class ModeResult:
     lyrics: str | None = None
     #: Per-stage outcome, for the record and for response metadata.
     stages: dict[str, Any] = field(default_factory=dict)
+    #: Advisory cover diagnostics computed before generation, never a quality gate.
+    preflight: dict[str, Any] | None = None
 
 
 def dispatch(mode: str, params: SongParameters, workdir: Path) -> ModeResult:
@@ -177,7 +181,12 @@ def prepare_cover(params: SongParameters, workdir: Path) -> ModeResult:
         timeout_seconds=SHEETSAGE_TIMEOUT_SECONDS,
         name="SheetSage2",
     )
+    raw_warnings = (melody.payload or {}).get("warnings")
+    transcription_warnings = raw_warnings if isinstance(raw_warnings, list) else []
+    if raw_warnings and not isinstance(raw_warnings, list):
+        transcription_warnings = [str(raw_warnings)]
     stages["sheetsage"] = {
+        "warnings": transcription_warnings,
         "ok": melody.ok,
         "seconds": round(melody.elapsed_seconds, 2),
         "error": melody.error,
@@ -281,8 +290,23 @@ def prepare_cover(params: SongParameters, workdir: Path) -> ModeResult:
         if not lyrics:
             raise ModeError("cover mode: Qwen3-ASR returned no lyrics and none were supplied")
 
-    log.info("cover mode: melody %d chars, lyrics %d chars", len(melody_abc), len(lyrics))
-    return ModeResult(mode=COVER, score_abc=melody_abc, lyrics=lyrics, stages=stages)
+    preflight = cover_preflight.build_report(melody_abc, lyrics, params, transcription_warnings)
+    try:
+        # Independent of save_artifacts(): preflight-only never invokes YuE2.
+        # Preserve the actual chord-stripped score and selected lyrics, not just
+        # the raw child outputs, which may differ from generation's inputs.
+        (workdir / "cover_score.abc").write_text(melody_abc, encoding="utf-8")
+        (workdir / "cover_lyrics.txt").write_text(lyrics, encoding="utf-8")
+        (workdir / "cover_preflight.json").write_text(json.dumps(preflight, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise ModeError(f"cover mode: could not save preflight artifacts — {exc}") from exc
+    log.info(
+        "cover mode: preflight sections=%s; melody %d chars, lyrics %d chars",
+        preflight["section_comparison"],
+        len(melody_abc),
+        len(lyrics),
+    )
+    return ModeResult(mode=COVER, score_abc=melody_abc, lyrics=lyrics, stages=stages, preflight=preflight)
 
 
 # --- edit --------------------------------------------------------------------

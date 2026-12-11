@@ -26,6 +26,25 @@ def job(**overrides: object) -> dict:
     return {"id": "job-1", "input": payload}
 
 
+@pytest.mark.parametrize("bad", [None, "true", "false", 0, 1, [], {}])
+def test_preflight_only_requires_a_real_boolean(bad: object) -> None:
+    with pytest.raises(ValidationError, match="preflight_only"):
+        validate_job(job(mode="cover", source_audio="https://example.invalid/a.wav", preflight_only=bad))
+
+
+@pytest.mark.parametrize("mode", ["create", "edit"])
+def test_preflight_only_is_cover_only(mode: str) -> None:
+    with pytest.raises(ValidationError, match="only for mode='cover'"):
+        validate_job(job(mode=mode, preflight_only=True))
+
+
+def test_preflight_flag_is_carried_and_echoed() -> None:
+    params = validate_job(job(mode="cover", source_audio="https://example.invalid/a.wav", preflight_only=True))
+    assert params.preflight_only is True
+    assert params.to_request_json()["preflight_only"] is True
+    assert validate_job(job()).preflight_only is False
+
+
 # --- happy path --------------------------------------------------------------
 
 

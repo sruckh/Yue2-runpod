@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import base64
 import importlib
+import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -267,6 +269,151 @@ def test_cover_reaches_the_mode_with_a_local_path(
     assert reached["lyrics_supplied"] is True, "the caller's lyrics must be honoured"
     assert "error" not in result or "source_audio" not in str(result.get("error", ""))
     assert params.source_audio == str(source)
+
+
+@pytest.fixture
+def cover_stages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Fake only model subprocesses; keep validation, preparation and upload real."""
+    from test_cover_preflight import score
+
+    import modes
+
+    source = tmp_path / "source.wav"
+    source.write_bytes(_MINIMAL_WAV)
+    state: dict[str, Any] = {"source": str(source), "abc": score("verse"), "warnings": ["Review vocal rhythm"]}
+
+    def stage(*args: Any, **kwargs: Any) -> Any:
+        is_melody = kwargs["name"] == "SheetSage2"
+        payload = {"abc": state["abc"], "warnings": state["warnings"]} if is_melody else {"text": "recognized words"}
+        asr_failed = not is_melody and state.get("asr_failed", False)
+        return SimpleNamespace(
+            ok=not asr_failed, elapsed_seconds=0.1, error="ASR failed" if asr_failed else None, payload=payload
+        )
+
+    monkeypatch.setattr(modes, "run_stage", stage)
+    return state
+
+
+@pytest.mark.parametrize("preflight_only", [True, False])
+def test_cover_preflight_is_saved_before_optional_generation(
+    handler_module: Any,
+    storage: Storage,
+    cover_stages: dict[str, Any],
+    fake_pipeline: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    preflight_only: bool,
+) -> None:
+    lyrics = "[Verse]\n  Keep these exact words!\n"
+    saved: dict[str, Any] = {}
+    upload = storage.upload_directory
+    generate = handler_module.generate
+
+    def checked_generate(params: Any, workdir: Path, config: Any) -> Any:
+        assert (workdir / "cover_preflight.json").is_file(), "preflight must precede generation"
+        assert params.lyrics == lyrics
+        assert params.abc == cover_stages["abc"]
+        return generate(params, workdir, config)
+
+    def capture(directory: Path, prefix: str) -> dict[str, Any]:
+        saved["report"] = json.loads((directory / "cover_preflight.json").read_text())
+        saved["lyrics"] = (directory / "cover_lyrics.txt").read_text()
+        saved["score"] = (directory / "cover_score.abc").read_text()
+        saved["directory"] = directory
+        return upload(directory, prefix)
+
+    monkeypatch.setattr(handler_module, "generate", checked_generate)
+    monkeypatch.setattr(storage, "upload_directory", capture)
+    result = handler_module.run_create_job(
+        cover_job(source_audio=cover_stages["source"], lyrics=lyrics, cfg_scale=1.2, preflight_only=preflight_only),
+        storage=storage,
+    )
+    assert "error" not in result, result
+    assert result["cover_preflight"] == saved["report"]
+    assert result["cover_preflight"]["section_comparison"] == "match"
+    assert result["stages"]["sheetsage"]["warnings"] == cover_stages["warnings"]
+    assert result["preflight_only"] is preflight_only
+    assert result["request"]["preflight_only"] is preflight_only
+    assert saved["lyrics"] == lyrics
+    assert saved["score"] == cover_stages["abc"]
+    assert "cover_preflight.json" in result["artifact_urls"]
+    assert "cover_lyrics.txt" in result["artifact_urls"]
+    assert "vram" in result
+    if preflight_only:
+        assert result["status"] == "preflight_complete"
+        assert result["audio_url"] is None
+        assert result["score_abc_url"].endswith("/cover_score.abc")
+        assert not fake_pipeline.calls
+        assert "audio.flac" not in storage.artifacts
+        assert "truncated" not in result, "no generation means no generation truncation claim"
+    else:
+        assert len(fake_pipeline.calls) == 1
+        assert fake_pipeline.calls[0]["lyrics"] == lyrics
+        assert fake_pipeline.calls[0]["cfg_scale"] == 1.2
+        assert fake_pipeline.calls[0]["cot"] == "melody"
+        assert "preflight_only" not in fake_pipeline.calls[0]
+        assert result["audio_url"] is not None
+        assert result["truncated"] is False
+
+
+def test_cover_preflight_uses_transcribed_lyrics_when_omitted(
+    handler_module: Any,
+    storage: Storage,
+    cover_stages: dict[str, Any],
+) -> None:
+    job = cover_job(source_audio=cover_stages["source"], preflight_only=True)
+    del job["input"]["lyrics"]
+    result = handler_module.run_create_job(job, storage=storage)
+    assert "error" not in result
+    assert result["cover_preflight"]["lyrics_source"] == "transcribed"
+    assert result["cover_preflight"]["section_comparison"] == "unknown"
+
+
+def test_advisory_asr_failure_does_not_discard_supplied_lyrics(
+    handler_module: Any,
+    storage: Storage,
+    cover_stages: dict[str, Any],
+) -> None:
+    cover_stages["asr_failed"] = True
+    result = handler_module.run_create_job(
+        cover_job(source_audio=cover_stages["source"], preflight_only=True),
+        storage=storage,
+    )
+    assert "error" not in result
+    assert result["stages"]["asr"]["ok"] is False
+    assert result["cover_preflight"]["lyrics_source"] == "supplied"
+
+
+def test_unknown_structure_does_not_block_normal_cover(
+    handler_module: Any,
+    storage: Storage,
+    cover_stages: dict[str, Any],
+    fake_pipeline: Any,
+) -> None:
+    cover_stages["abc"] = cover_stages["abc"].replace("% verse\n", "")
+    result = handler_module.run_create_job(cover_job(source_audio=cover_stages["source"]), storage=storage)
+    assert "error" not in result
+    assert result["cover_preflight"]["section_comparison"] == "unknown"
+    assert len(fake_pipeline.calls) == 1
+
+
+def test_preflight_upload_failure_returns_a_named_error(
+    handler_module: Any,
+    storage: Storage,
+    cover_stages: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from storage import StorageError
+
+    def fail(*args: Any) -> Any:
+        raise StorageError("test upload failure")
+
+    monkeypatch.setattr(storage, "upload_directory", fail)
+    result = handler_module.run_create_job(
+        cover_job(source_audio=cover_stages["source"], preflight_only=True),
+        storage=storage,
+    )
+    assert "test upload failure" in result["error"]
+    assert "vram" in result
 
 
 # =============================================================================
