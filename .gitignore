@@ -53,3 +53,14 @@ pyrightconfig.json
 # Editor/tool state
 .mcp.json
 *.log
+
+# Trail's local tooling files. Listed by name rather than ignoring `.trail/`,
+# so committed learnings under `.trail/learnings/` stay trackable.
+.trail/.gitignore
+.trail/README.md
+.trail/hook.cjs
+
+# Local audio used for testing covers — never committed.
+*.mp3
+*.wav
+*.m4a
